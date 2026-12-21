@@ -308,6 +308,8 @@ static uint16_t mix(uint16_t a, uint16_t b, float k) {  // k = 0 -> a, 1 -> b
   return (r << 11) | (g << 5) | bl;
 }
 
+#include "coins.h"
+
 // Advance counters, particles and shake. Returns true while anything moves.
 static bool animStep(uint32_t dtMs) {
   bool busy = false;
@@ -335,6 +337,7 @@ static bool animStep(uint32_t dtMs) {
         uint64_t each = (uint64_t)step / n;
         for (int k = 0; k < n; k++)
           spawnParticle(k == n - 1 ? (uint64_t)step - each * (n - 1) : each, toolColour(a.id));
+        coins::spawnForTokens((uint64_t)step);
       }
       if (a.shown >= a.target) {
         a.shown = a.target;
@@ -559,6 +562,7 @@ static void drawToolPage() {
   // last 24h
   sparkline(60, 380, 360, 40, t.hist, tc);
   drawDots(452);
+  coins::draw();
   drawParticles();
 }
 
@@ -1175,6 +1179,7 @@ static void imuTask(void *) {
     if (imu.getAccelerometer(x, y, z)) {
       float g = sqrtf(x * x + y * y + z * z);
       lastG = g;
+      coins::feedImu(x, y, z);
       // Movement = accel departs from its slow baseline (picked up, tilted,
       // nudged). Typing on the same desk stays well under MOVE_G.
       if (!haveBase) { bx = x; by = y; bz = z; haveBase = true; }
@@ -1334,6 +1339,7 @@ void loop() {
     bool was = animating;
     animating = animStep(min<uint32_t>(dt, 100));
     animating = animPopup(dt) || animating;
+    animating = coins::step(min<uint32_t>(dt, 100)) || animating;
     if (animating || was) dirty = true;
   }
 
