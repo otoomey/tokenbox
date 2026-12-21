@@ -9,8 +9,8 @@ import subprocess
 import sys
 import time
 
-COMMANDS = {"claude": "claude", "codex": "codex", "opencode": "opencode"}
-NAMES = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode"}
+COMMANDS = {"claude": "claude", "codex": "codex", "antigravity": "agy", "opencode": "opencode"}
+NAMES = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "opencode": "OpenCode"}
 
 
 def _session_env() -> dict:
@@ -89,6 +89,10 @@ class Launcher:
             return ""
         self.last = time.time()
         tool = tool if tool in COMMANDS else "claude"
+        if tool == "antigravity" and sys.platform == "darwin":
+            if any(os.path.isdir(os.path.expanduser(f"{d}/Antigravity.app")) for d in ("/Applications", "~/Applications")):
+                subprocess.run(["open", "-a", "Antigravity"], check=True, timeout=10)
+                return f"opening {NAMES[tool]}"
         env = _session_env()
         cmd = shutil.which(COMMANDS[tool], path=env.get("PATH"))
         if not cmd:

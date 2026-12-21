@@ -2,7 +2,7 @@
 
 <p align="center"><img src="docs/demo.gif" width="360" alt="tokenbox counting up Claude Code tokens"></p>
 
-A toy live token usage display for *Claude Code*, *Codex* and *OpenCode* on a
+A toy live token usage display for *Claude Code*, *Codex*, *Antigravity* and *OpenCode* on a
 [Waveshare ESP32-S3-Touch-AMOLED-2.16](https://docs.waveshare.com/ESP32-S3-Touch-AMOLED-2.16).
 
 Requires running a small service on your machine to communicate token usage to the device. (See instructions below)
@@ -76,7 +76,25 @@ be flashed over USB once; see below.
 |---|---|---|
 | Claude Code | `~/.claude/projects/**/*.jsonl` | via the statusLine hook above |
 | Codex | `~/.codex/sessions/**/*.jsonl` | same logs (`rate_limits`) |
+| Antigravity | `~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl` | none |
 | OpenCode | `~/.local/share/opencode` (JSON storage or `opencode.db`) | none |
+
+### Multiple displays & controls
+
+A single `tokenbox run` service automatically drives all connected USB and remembered Bluetooth displays at once, and each display can either show all swipeable tools (auto-sliding to whichever tool just responded) or be pinned to specific tool(s):
+
+```sh
+tokenbox devices                          # list connected & remembered displays
+tokenbox assign tokenbox-c7f9 claude      # lock a display to one tool
+tokenbox assign tokenbox-c7f9 codex,claude,antigravity  # set default order (still swipeable)
+tokenbox assign tokenbox-c7f9 all         # reset to all tools
+```
+
+On the display:
+- **Token burn effects**: hero counter ticks in `0.001M` steps with 3D spinning gold coins (following 360° IMU gravity) and a 16-timbre ES8311 polyphonic synthesizer.
+- **Short-press `+/KEY` (GPIO 18)**: cycle `Festive Mode` (Tokenbox + snow/garland online, Aurora Snow Globe offline) → `Snow Globe` (fullscreen Christmas tree, 360° snow, tap/shake fireworks + music box) → `Classic Mode`.
+- **Long-press `+/KEY` (0.6 s)**: cycle audio volume (`Soft` → `Medium` → `Muted`).
+- **`BOOT` button**: cycle brightness.
 
 ## Bluetooth
 

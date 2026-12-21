@@ -34,7 +34,7 @@ LABEL = "com.github.otoomey.tokenbox"
 PLIST_PATH = Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
 LOG_PATH = Path.home() / "Library" / "Logs" / "tokenbox.log"
 # launchd starts agents with a bare environment; carry these over from the installing shell.
-KEEP_ENV = ("PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME")
+KEEP_ENV = ("PATH", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME")
 
 
 def _executable() -> str:

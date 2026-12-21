@@ -11,7 +11,7 @@ import asyncio
 import sys
 import threading
 
-from . import collect
+from . import collect, devices
 
 SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
 RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  # host -> display
@@ -21,9 +21,11 @@ PAIR_TIMEOUT_S = 60  # the first write waits for the passkey to be typed
 
 
 def remember(name: str) -> None:
+    _, is_new = devices.remember_device(ble_name=name)
     if name != known_name():
         collect.CACHE_DIR.mkdir(parents=True, exist_ok=True)
         NAME_FILE.write_text(name)
+    if is_new:
         print(f"will use {name} over Bluetooth when unplugged", file=sys.stderr)
 
 
@@ -32,6 +34,29 @@ def known_name() -> str | None:
         return NAME_FILE.read_text().strip() or None
     except OSError:
         return None
+
+
+def known_names() -> list[str]:
+    return devices.known_ble_names()
+
+
+def discover_names(wanted: set[str], timeout: float = 4.0) -> set[str]:
+    """Scan once and return advertising tokenbox display names matching `wanted`."""
+    if not wanted:
+        return set()
+
+    async def _scan():
+        from bleak import BleakScanner
+
+        found = await BleakScanner.discover(timeout=timeout, service_uuids=[SERVICE], return_adv=True)
+        out: set[str] = set()
+        for dev, adv in found.values():
+            n = adv.local_name or dev.name or ""
+            if n in wanted:
+                out.add(n)
+        return out
+
+    return asyncio.run(_scan())
 
 
 class BleLink:

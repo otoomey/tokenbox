@@ -1,7 +1,7 @@
-"""Collect token usage from local Claude Code, Codex and OpenCode data.
+"""Collect token usage from local Claude Code, Codex, Antigravity and OpenCode data.
 
 Everything is read from files on this machine; nothing is sent anywhere
-except to the display over USB.
+except to the display over USB or Bluetooth.
 """
 
 from __future__ import annotations
@@ -226,6 +226,59 @@ class CodexSource(Source):
         return out
 
 
+class AntigravitySource(Source):
+    """Antigravity stores per-step token counts in brain/*/.system_generated/logs/transcript.jsonl."""
+
+    id, name = "antigravity", "Antigravity"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.root = Path(os.environ.get("ANTIGRAVITY_HOME", HOME / ".gemini" / "antigravity")) / "brain"
+        self.tail = JsonlTail()
+        self.by_key: dict[str, Event] = {}
+
+    def prune(self) -> None:
+        super().prune()
+        cutoff = time.time() - KEEP_S
+        self.by_key = {k: e for k, e in self.by_key.items() if e.ts >= cutoff}
+
+    def poll(self) -> None:
+        self.present = self.root.is_dir()
+        if not self.present:
+            return
+        paths = glob.glob(str(self.root / "*" / ".system_generated" / "logs" / "transcript.jsonl"))
+        for path, line in self.tail.new_lines(paths):
+            if b'"input_tokens"' not in line and b'"output_tokens"' not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            inp = d.get("input_tokens") or 0
+            out = d.get("output_tokens") or 0
+            cr = d.get("cache_read_tokens") or 0
+            if inp <= 0 and out <= 0 and cr <= 0:
+                continue
+            ca = d.get("created_at")
+            if not ca:
+                continue
+            try:
+                ts = _iso(ca)
+            except (TypeError, ValueError):
+                continue
+            model = d.get("model") or "?"
+            key = f"{path}:{d.get('step_index')}"
+            ev = self.by_key.get(key)
+            if ev is None:
+                ev = self.by_key[key] = Event(ts, model)
+                self.events.append(ev)
+            elif ev.model == "?" and model != "?":
+                ev.model = model
+            ev.inp = max(ev.inp, inp)
+            ev.out = max(ev.out, out)
+            ev.cr = max(ev.cr, cr)
+
+
 class OpenCodeSource(Source):
     """OpenCode stores messages either as JSON files (older) or in SQLite (newer)."""
 
@@ -324,15 +377,20 @@ def _sum(events: list[Event]) -> dict:
 
 
 def _short_model(m: str) -> str:
-    return m.removeprefix("claude-").split("[")[0][:20]
+    return m.removeprefix("claude-").split("[")[0][:22]
 
 
-def snapshot(sources: list[Source]) -> dict:
+def snapshot(sources: list[Source], tool_ids: list[str] | None = None) -> dict:
     now = time.time()
     lt = time.localtime(now)
     midnight = time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+    by_id = {s.id: s for s in sources}
+    if tool_ids:
+        ordered = [by_id[tid] for tid in tool_ids if tid in by_id]
+    else:
+        ordered = list(sources)
     tools = []
-    for s in sources:
+    for s in ordered:
         s.prune()
         ev = s.events
         hist = [0] * HIST_BINS
@@ -346,8 +404,10 @@ def snapshot(sources: list[Source]) -> dict:
         if recent:
             counts: dict[str, int] = {}
             for e in recent:
-                counts[e.model] = counts.get(e.model, 0) + e.out
-            model = _short_model(max(counts, key=counts.get))
+                if e.model and e.model != "?":
+                    counts[e.model] = counts.get(e.model, 0) + max(e.out, 1)
+            if counts:
+                model = _short_model(max(counts, key=counts.get))
         tools.append(
             {
                 "id": s.id,
@@ -366,4 +426,4 @@ def snapshot(sources: list[Source]) -> dict:
 
 
 def default_sources() -> list[Source]:
-    return [ClaudeSource(), CodexSource(), OpenCodeSource()]
+    return [ClaudeSource(), CodexSource(), AntigravitySource(), OpenCodeSource()]

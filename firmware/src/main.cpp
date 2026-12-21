@@ -19,13 +19,14 @@
 #include "ble_link.h"
 #include <Update.h>
 #include <esp_ota_ops.h>
+#include <esp_task_wdt.h>
 #include <mbedtls/base64.h>
 #include <mbedtls/sha256.h>
 
 // Bump when a release needs the display flashed again: hosts offer the new
 // image to displays that report a lower number (see scripts/firmware_manifest.py).
 #ifndef FW_VERSION
-#define FW_VERSION 2
+#define FW_VERSION 3
 #endif
 
 // A new image from an over-the-air update stays on probation until it has run
@@ -49,6 +50,7 @@ extern "C" bool verifyRollbackLater() { return true; }
 #define TP_INT 11
 #define TP_RST 40
 #define BTN_BOOT 0
+#define BTN_KEY 18
 
 Arduino_DataBus *bus = new Arduino_ESP32QSPI(LCD_CS, LCD_SCLK, LCD_SDIO0, LCD_SDIO1, LCD_SDIO2, LCD_SDIO3);
 Arduino_CO5300 *panel = new Arduino_CO5300(bus, LCD_RESET, 0, LCD_W, LCD_H, 0, 0, 0, 0);
@@ -58,6 +60,7 @@ Arduino_Canvas *canvases[2] = {new Arduino_Canvas(LCD_W, LCD_H, panel), new Ardu
 Arduino_Canvas *gfx = canvases[0];  // current draw target
 QueueHandle_t flushQ;
 SemaphoreHandle_t bufFree[2];
+SemaphoreHandle_t i2cMux;  // protects shared Wire I2C bus across imuTask & loopTask
 volatile int pendingBright = -1;  // applied by the flush task (it owns the bus)
 int drawIdx = 0;
 TouchDrvCST92xx touch;
@@ -87,6 +90,7 @@ const uint16_t C_BAD = rgb(0xE5534B);
 static uint16_t toolColour(const char *id) {
   if (!strcmp(id, "claude")) return rgb(0xD97757);
   if (!strcmp(id, "codex")) return rgb(0x7FA8F5);
+  if (!strcmp(id, "antigravity")) return rgb(0x38D9A9);
   if (!strcmp(id, "opencode")) return rgb(0xF2C14E);
   return C_TEXT;
 }
@@ -103,7 +107,7 @@ struct Limit {
   uint32_t reset = 0;
 };
 struct Tool {
-  char id[12] = "", name[20] = "", model[24] = "";
+  char id[16] = "", name[20] = "", model[24] = "";
   bool ok = false;
   Sum h5, today, d7;
   uint32_t hist[24] = {0};
@@ -112,7 +116,7 @@ struct Tool {
   uint32_t last = 0;
 };
 
-const int MAX_TOOLS = 3;
+const int MAX_TOOLS = 4;
 Tool tools[MAX_TOOLS];
 int ntools = 0;
 uint32_t hostNow = 0, hostNowAtMs = 0, lastRxMs = 0;
@@ -123,6 +127,7 @@ enum Page { TOOL, DETAIL };
 Page page = TOOL;
 int cur = 0;  // index of the tool on screen
 uint32_t pageSinceMs = 0;
+uint32_t lastManualSwipeMs = 0, lastAutoSwitchMs = 0;
 
 const uint8_t BRIGHT_LEVELS[] = {255, 180, 110, 50};
 int brightIdx = 1;
@@ -145,6 +150,13 @@ static void fmtTokens(uint64_t v, char *buf, size_t n) {
   else if (v < 10000000) snprintf(buf, n, "%.2fM", v / 1e6);
   else if (v < 1000000000) snprintf(buf, n, "%.1fM", v / 1e6);
   else snprintf(buf, n, "%.2fB", v / 1e9);
+}
+
+static void fmtHeroTokens(uint64_t v, char *buf, size_t n) {
+  if (v == 0) snprintf(buf, n, "0");
+  else if (v < 1000) snprintf(buf, n, "%u", (unsigned)v);
+  else if (v < 1000000000ULL) snprintf(buf, n, "%.3fM", v / 1e6);
+  else snprintf(buf, n, "%.3fB", v / 1e9);
 }
 
 static void fmtDuration(int32_t s, char *buf, size_t n) {
@@ -209,7 +221,7 @@ static void sparkline(int16_t x, int16_t y, int16_t w, int16_t h, const uint32_t
 // each step throws off a "+N" that flies away, and the page shakes with the
 // flow rate.
 struct Anim {
-  char id[12] = "";
+  char id[16] = "";
   double shown = 0;     // value currently displayed for "today"
   uint64_t target = 0;  // latest value from the host
   double burst = 0;     // gap to cover when the latest data arrived
@@ -225,7 +237,8 @@ static Anim &animFor(const char *id) {
     if (a.init && !strcmp(a.id, id)) return a;
   for (Anim &a : anims)
     if (!a.init) {
-      strcpy(a.id, id);
+      strncpy(a.id, id, sizeof a.id - 1);
+      a.id[sizeof a.id - 1] = 0;
       return a;
     }
   return anims[0];
@@ -308,6 +321,9 @@ static uint16_t mix(uint16_t a, uint16_t b, float k) {  // k = 0 -> a, 1 -> b
   return (r << 11) | (g << 5) | bl;
 }
 
+namespace audio { static void setTool(const char *toolId); }
+namespace coins { static void spawnForTokens(uint64_t stepTokens); }
+
 // Advance counters, particles and shake. Returns true while anything moves.
 static bool animStep(uint32_t dtMs) {
   bool busy = false;
@@ -330,11 +346,13 @@ static bool animStep(uint32_t dtMs) {
       a.energy = max(a.energy, min(1.0f, 0.25f + a.flow / 20000.0f));
       bool onScreen = page == TOOL && cur < ntools && !strcmp(tools[cur].id, a.id);
       if (onScreen) {
+        audio::setTool(a.id);
         // more labels while the gap is large: 3 at the start, 1 near the end
         int n = 1 + (int)min(2.0, 3.0 * rem / max(a.burst, 1.0));
         uint64_t each = (uint64_t)step / n;
         for (int k = 0; k < n; k++)
           spawnParticle(k == n - 1 ? (uint64_t)step - each * (n - 1) : each, toolColour(a.id));
+        coins::spawnForTokens((uint64_t)step);
       }
       if (a.shown >= a.target) {
         a.shown = a.target;
@@ -393,6 +411,10 @@ static int16_t shakeOffY() { return shakeY; }
 // The panel has rounded corners: keep content inside x/y 40..440 near the
 // top and bottom edges; the middle rows can use a little more width.
 static const int16_t L = 44, R = 436, CX = 240;
+
+#include "audio.h"
+#include "christmas.h"
+#include "coins.h"
 
 // Host is "online" until it says bye (service stop / shutdown) or misses
 // 2.5 heartbeats (it sends at least every 10 s).
@@ -482,7 +504,7 @@ static void drawTitle(const Tool &t, int16_t y) {
 static void drawWaiting() {
   drawClock(52);
   text(CX, 230, haveData ? "no tools found" : "waiting for host...", u8g2_font_helvB18_tr, C_DIM, -1);
-  text(CX, 264, haveData ? "no Claude Code / Codex / OpenCode data" : "run:  tokenbox run", u8g2_font_helvR14_tr,
+  text(CX, 264, haveData ? "no Claude / Codex / Antigravity data" : "run:  tokenbox run", u8g2_font_helvR14_tr,
        C_FAINT, -1);
 }
 
@@ -525,16 +547,16 @@ static void drawToolPage() {
   drawTitle(t, 104);
   if (t.model[0]) text(CX, 132, t.model, u8g2_font_helvR14_tr, C_DIM, -1);
 
-  // hero: tokens today
+  // hero: tokens today (in M with 3 decimal places so 1k increments tick visibly)
   uint64_t shown = animShown(t.id, t.today.fresh());
   uint64_t lag = t.today.fresh() > shown ? t.today.fresh() - shown : 0;  // not yet played back
   float e = animEnergy(t.id);
-  fmtTokens(shown, buf, sizeof buf);
+  fmtHeroTokens(shown, buf, sizeof buf);
   text(CX, 216, buf, u8g2_font_logisoso58_tr, !hostOnline() ? C_DIM : shown ? mix(C_TEXT, tc, min(1.0f, e * 1.5f)) : C_FAINT, -1);
   text(CX, 244, "tokens today", u8g2_font_helvR14_tr, C_DIM, -1);
-  fmtTokens(t.h5.fresh() - min(lag, t.h5.fresh()), a, sizeof a);
-  fmtTokens(t.d7.fresh() - min(lag, t.d7.fresh()), b, sizeof b);
-  snprintf(buf, sizeof buf, "5h  %s        7d  %s", a, b);
+  fmtHeroTokens(t.h5.fresh() - min(lag, t.h5.fresh()), a, sizeof a);
+  fmtHeroTokens(t.d7.fresh() - min(lag, t.d7.fresh()), b, sizeof b);
+  snprintf(buf, sizeof buf, "5h  %s      7d  %s", a, b);
   text(CX, 276, buf, u8g2_font_helvB14_tr, C_TEXT, -1);
 
   // plan limits
@@ -559,6 +581,7 @@ static void drawToolPage() {
   // last 24h
   sparkline(60, 380, 360, 40, t.hist, tc);
   drawDots(452);
+  coins::draw();
   drawParticles();
 }
 
@@ -657,7 +680,7 @@ static void flushTask(void *) {
     flushUs = micros() - t;
     frames++;
     xSemaphoreGive(bufFree[k]);
-    vTaskDelay(1);  // the QSPI driver busy-waits; let IDLE0 feed the task watchdog
+    vTaskDelay(pdMS_TO_TICKS(4));  // keep Core 0 IDLE & BLE healthy between QSPI flushes
   }
 }
 
@@ -677,8 +700,10 @@ bool shuttingDown = false;
 static bool onBattery() { return pmuOk && !pmu.isVbusIn(); }
 
 static void powerOff() {
+  if (i2cMux) xSemaphoreTake(i2cMux, pdMS_TO_TICKS(100));
   pmu.clearIrqStatus();
   pmu.shutdown();
+  if (i2cMux) xSemaphoreGive(i2cMux);
   for (;;) delay(1000);  // the PMU cuts our power
 }
 
@@ -733,6 +758,7 @@ static void pollPower() {
   static uint32_t last = 0, lastVbus = 0;
   if (millis() - last < 30) return;
   last = millis();
+  if (!i2cMux || xSemaphoreTake(i2cMux, pdMS_TO_TICKS(20)) != pdTRUE) return;
   if (millis() - lastVbus > 500) {
     lastVbus = millis();
     vbusPresent = pmu.isVbusIn();
@@ -746,6 +772,7 @@ static void pollPower() {
   bool pressed = pmu.isPekeyNegativeIrq(), released = pmu.isPekeyPositiveIrq();
   bool vbusChanged = pmu.isVbusInsertIrq() || pmu.isVbusRemoveIrq();
   pmu.clearIrqStatus();
+  xSemaphoreGive(i2cMux);
   if (pressed) {
     pkeyDown = true;
     pkeyDownMs = millis();
@@ -849,10 +876,15 @@ static void render() {
   gfx->fillScreen(C_BG);
   if (ota.active) drawOta();
   else if (ble::passkey) drawPairing();
+  else if (xmas::showingGlobe(hostOnline(), showQrPage())) xmas::drawGlobePage(hostOnline());
   else if (showQrPage()) drawQrPage();
   else if (ntools == 0) drawWaiting();
-  else if (page == DETAIL) drawDetail();
-  else drawToolPage();
+  else {
+    if (xmas::mode == xmas::FESTIVE) xmas::drawOverlayBack();
+    if (page == DETAIL) drawDetail();
+    else drawToolPage();
+    if (xmas::mode == xmas::FESTIVE) xmas::drawOverlayFront();
+  }
   drawBattery();
   drawToast();
   drawPowerPopup();
@@ -866,6 +898,7 @@ static void slideIn(int dir) {
   const int16_t steps[] = {300, 170, 90, 40, 12};
   const float dots[] = {0.25f, 0.5f, 0.72f, 0.88f, 0.96f};
   for (int k = 0; k < 5; k++) {
+    esp_task_wdt_reset();
     slideX = dir * steps[k];
     dotT = dots[k];
     render();
@@ -969,7 +1002,7 @@ static void handleLine(const char *line) {
   hostNowAtMs = millis();
   tzOff = doc["tz"] | 0;
   JsonArrayConst arr = doc["tools"];
-  char curId[12];
+  char curId[16];
   strcpy(curId, ntools ? tools[cur].id : "");
   ntools = 0;
   uint64_t total = 0;
@@ -997,19 +1030,57 @@ static void handleLine(const char *line) {
     t.last = o["last"] | 0U;
     total += t.d7.fresh() + t.d7.cr;
   }
-  for (int i = 0; i < ntools; i++) animSetTarget(tools[i].id, tools[i].today.fresh());
+  int burstIdx = -1;
+  uint64_t burstMax = 0;
+  for (int i = 0; i < ntools; i++) {
+    Anim &a = animFor(tools[i].id);
+    uint64_t nextVal = tools[i].today.fresh();
+    if (haveData && a.init && nextVal > a.target) {
+      uint64_t d = nextVal - a.target;
+      if (d > burstMax) { burstMax = d; burstIdx = i; }
+    }
+    animSetTarget(tools[i].id, nextVal);
+  }
   cur = 0;  // stay on the same tool if it is still listed
-  for (int i = 0; i < ntools; i++)
-    if (!strcmp(tools[i].id, curId)) cur = i;
+  if (haveData) {
+    for (int i = 0; i < ntools; i++)
+      if (!strcmp(tools[i].id, curId)) cur = i;
+  } else if (ntools > 1) {
+    // On first connect, open to the most recently active tool
+    for (int i = 1; i < ntools; i++)
+      if (tools[i].last > tools[cur].last) cur = i;
+  }
+  const char *sel = doc["select"] | "";
+  if (sel[0]) {
+    for (int i = 0; i < ntools; i++)
+      if (!strcmp(tools[i].id, sel)) cur = i;
+  } else if (haveData && burstIdx >= 0 && burstIdx != cur && ntools >= 2 && page == TOOL &&
+             !xmas::showingGlobe(hostOnline(), showQrPage()) &&
+             (!lastManualSwipeMs || millis() - lastManualSwipeMs > 15000) &&
+             (!lastAutoSwitchMs || millis() - lastAutoSwitchMs > 2500)) {
+    // Auto-slide to whichever tool just burned new tokens!
+    int diff = (burstIdx - cur + ntools) % ntools;
+    int dir = (diff <= ntools / 2) ? 1 : -1;
+    dotFrom = cur;
+    cur = burstIdx;
+    lastAutoSwitchMs = millis();
+    if (!screenOff) slideIn(dir);
+  }
   if (total != lastTotal) {  // new usage counts as activity (wakes the screen)
     if (haveData) lastActivityMs = millis();
     lastTotal = total;
   }
+  if (!haveData && ntools > 0) {
+    audio::setTool(tools[cur].id);
+    coins::spawnBurst(12);  // welcome gold-coin splash on connect
+  }
   haveData = true;
   lastRxMs = millis();
   dirty = true;
-  emit("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d,\"fw\":%d,\"ble\":\"%s\"}", ntools,
-                ntools ? tools[0].today.fresh() : 0ULL, renderUs, flushUs, frames, imuOk, lastG, moveCount, sqrtf(maxDev),
+  emit("{\"t\":\"ack\",\"tools\":%d,\"claude_today\":%llu,\"render_us\":%u,\"flush_us\":%u,\"frames\":%u,\"imu\":%d,\"g\":%.2f,\"ax\":%.2f,\"ay\":%.2f,\"az\":%.2f,\"moves\":%u,\"maxdev\":%.3f,\"off\":%d,\"idle_s\":%u,\"pmu\":%d,\"vbus\":%d,\"bat\":%d,\"pwron_src\":%d,\"fw\":%d,\"ble\":\"%s\"}", ntools,
+                ntools ? tools[0].today.fresh() : 0ULL, renderUs, flushUs, frames, imuOk, lastG,
+                (float)xmas::axFast, (float)xmas::ayFast, (float)xmas::azFast,
+                moveCount, sqrtf(maxDev),
                 screenOff, (millis() - lastActivityMs) / 1000, pmuOk, pmuOk && pmu.isVbusIn(),
                 pmuOk ? pmu.getBatteryPercent() : -1, pmuOk ? (int)pmu.getPowerOnSource() : -1, FW_VERSION, ble::name);
   maxDev = 0;
@@ -1063,6 +1134,21 @@ static void onTap(int16_t x, int16_t y) {
     return;
   }
   if (wakeOnly()) return;
+  bool globeNow = xmas::showingGlobe(hostOnline(), showQrPage());
+  if (globeNow) {
+    if (!hostOnline() && y > 410) {
+      xmas::qrOverride = true;  // tap bottom hint while offline -> QR setup page
+    } else {
+      xmas::spawnSparkleBurst(x, y, 24);  // tap anywhere on sky/tree -> instant fireworks!
+    }
+    dirty = true;
+    return;
+  }
+  if (xmas::mode == xmas::FESTIVE && !hostOnline() && showQrPage() && xmas::qrOverride) {
+    xmas::qrOverride = false;  // QR setup page -> back to Snow Globe
+    dirty = true;
+    return;
+  }
   if (y < 72) {
     emit("{\"t\":\"req\"}");  // tap the clock: refresh now
   } else if (ntools) {
@@ -1073,10 +1159,17 @@ static void onTap(int16_t x, int16_t y) {
 }
 
 static void onSwipe(int dir) {  // dir = +1: finger moved left (next tool)
-  if (wakeOnly() || ntools < 2) return;
+  if (wakeOnly()) return;
+  if (xmas::showingGlobe(hostOnline(), showQrPage())) {
+    xmas::triggerBlizzard(0.85f, true);
+    dirty = true;
+    return;
+  }
+  if (ntools < 2) return;
   dotFrom = cur;
   cur = (cur + dir + ntools) % ntools;
   pageSinceMs = millis();
+  lastManualSwipeMs = millis();
   slideIn(dir);
   dirty = true;
 }
@@ -1089,7 +1182,9 @@ static void pollTouch() {
   if (millis() - lastRead < 15) return;
   lastRead = millis();
   int16_t x[5], y[5];
+  if (!i2cMux || xSemaphoreTake(i2cMux, pdMS_TO_TICKS(15)) != pdTRUE) return;
   uint8_t n = touch.getPoint(x, y, touch.getSupportTouchPoint());
+  xSemaphoreGive(i2cMux);
   if (n) {
     if (!down) { x0 = x1 = x[0]; y0 = y1 = y[0]; }
     else { x1 = x[0]; y1 = y[0]; }
@@ -1104,21 +1199,38 @@ static void pollTouch() {
 }
 
 static void pollButton() {
-  static bool was = false;
-  bool down = digitalRead(BTN_BOOT) == LOW;
-  if (down && !was) {
+  static bool wasBoot = false, wasKey = false, keyLongFired = false;
+  static uint32_t keyDownMs = 0;
+  bool downBoot = digitalRead(BTN_BOOT) == LOW;
+  if (downBoot && !wasBoot) {
     brightIdx = (brightIdx + 1) % sizeof(BRIGHT_LEVELS);
     lastActivityMs = millis();
     dirty = true;
   }
-  was = down;
+  wasBoot = downBoot;
+
+  bool downKey = digitalRead(BTN_KEY) == LOW;
+  if (downKey && !wasKey) {
+    keyDownMs = millis();
+    keyLongFired = false;
+    lastActivityMs = millis();
+  } else if (downKey && !keyLongFired && millis() - keyDownMs >= 600) {
+    keyLongFired = true;
+    showToast(audio::cycleVolume(), 1800);
+    dirty = true;
+  } else if (!downKey && wasKey && !keyLongFired) {
+    lastActivityMs = millis();
+    showToast(xmas::cycleMode(), 1800);
+    dirty = true;
+  }
+  wasKey = downKey;
 }
 
 // Idle policy: dim after DIM_MS, panel off (display off + sleep) after OFF_MS;
 // much sooner on battery. Activity = touch, picking the board up / moving it,
-// BOOT/PWR buttons, new usage.
-static const uint32_t DIM_MS = 2UL * 60 * 1000, OFF_MS = 5UL * 60 * 1000;
-static const uint32_t DIM_BATT_MS = 15UL * 1000, OFF_BATT_MS = 30UL * 1000;
+// BOOT/KEY/PWR buttons, new usage.
+static const uint32_t DIM_MS = 5UL * 60 * 1000, OFF_MS = 15UL * 60 * 1000;
+static const uint32_t DIM_BATT_MS = 20UL * 1000, OFF_BATT_MS = 45UL * 1000;
 
 static void updateBrightness() {
   uint32_t idle = millis() - lastActivityMs;
@@ -1126,6 +1238,7 @@ static void updateBrightness() {
   if (idle > offMs) {
     if (!screenOff) {
       screenOff = true;
+      audio::setSleeping(true);
       int cmd = CMD_PANEL_OFF;
       xQueueSend(flushQ, &cmd, portMAX_DELAY);
       curBright = 0;
@@ -1134,6 +1247,7 @@ static void updateBrightness() {
   }
   if (screenOff) {  // wake: panel back on, then redraw at the right brightness
     screenOff = false;
+    audio::setSleeping(false);
     int cmd = CMD_PANEL_ON;
     xQueueSend(flushQ, &cmd, portMAX_DELAY);
     curBright = 0;
@@ -1172,9 +1286,15 @@ static void imuTask(void *) {
       continue;
     }
     float x, y, z;
-    if (imu.getAccelerometer(x, y, z)) {
+    bool got = false;
+    if (i2cMux && xSemaphoreTake(i2cMux, pdMS_TO_TICKS(20)) == pdTRUE) {
+      got = imu.getAccelerometer(x, y, z);
+      xSemaphoreGive(i2cMux);
+    }
+    if (got) {
       float g = sqrtf(x * x + y * y + z * z);
       lastG = g;
+      xmas::feedImu(x, y, z, fabsf(g - 1.0f));
       // Movement = accel departs from its slow baseline (picked up, tilted,
       // nudged). Typing on the same desk stays well under MOVE_G.
       if (!haveBase) { bx = x; by = y; bz = z; haveBase = true; }
@@ -1199,7 +1319,7 @@ static void imuTask(void *) {
       }
       above = hi;
     }
-    vTaskDelay(pdMS_TO_TICKS(10));
+    vTaskDelay(pdMS_TO_TICKS(15));
   }
 }
 
@@ -1214,6 +1334,12 @@ static void pollShake() {
   if (!shakeEvent) return;
   shakeEvent = false;
   lastActivityMs = millis();
+  if (xmas::mode != xmas::OFF) xmas::triggerBlizzard(1.0f, xmas::showingGlobe(hostOnline(), showQrPage()));
+  if (xmas::showingGlobe(hostOnline(), showQrPage())) {
+    shakeEnergy = 6;
+    dirty = true;
+    return;  // in Snow Globe mode, shaking triggers a snowstorm + fireworks without launching a terminal
+  }
   shakeEnergy = 10;  // shake the screen back
   const char *id = ntools ? tools[cur].id : "claude";
   if (!hostOnline()) {
@@ -1233,8 +1359,12 @@ void setup() {
   Serial.setRxBufferSize(8192);
   Serial.begin(115200);
   pinMode(BTN_BOOT, INPUT_PULLUP);
+  pinMode(BTN_KEY, INPUT_PULLUP);
   Wire.begin(IIC_SDA, IIC_SCL);
+  Wire.setTimeOut(50);
+  i2cMux = xSemaphoreCreateMutex();
   initPower();  // first: may switch straight back off (button released before ~3 s)
+  audio::begin();  // init ES8311 & I2S before imuTask starts (zero I2C during playback)
 
   if (!canvases[0]->begin()) Serial.println("display init failed");
   canvases[1]->begin(GFX_SKIP_OUTPUT_BEGIN);
@@ -1246,13 +1376,13 @@ void setup() {
     b = xSemaphoreCreateBinary();
     xSemaphoreGive(b);
   }
-  xTaskCreatePinnedToCore(flushTask, "flush", 4096, nullptr, 2, nullptr, 0);
+  xTaskCreatePinnedToCore(flushTask, "flush", 6144, nullptr, 2, nullptr, 0);
 
   imuOk = imu.begin(Wire, QMI8658_L_SLAVE_ADDRESS, IIC_SDA, IIC_SCL);
   if (imuOk) {
     imu.configAccelerometer(SensorQMI8658::ACC_RANGE_8G, SensorQMI8658::ACC_ODR_250Hz, SensorQMI8658::LPF_MODE_0);
     imu.enableAccelerometer();
-    xTaskCreatePinnedToCore(imuTask, "imu", 4096, nullptr, 2, nullptr, 1);
+    xTaskCreatePinnedToCore(imuTask, "imu", 6144, nullptr, 2, nullptr, 1);
   }
 
   touch.setPins(TP_RST, TP_INT);
@@ -1265,10 +1395,12 @@ void setup() {
 
   lastActivityMs = millis();
   ble::begin();
+  esp_task_wdt_add(NULL);  // auto-recover if loopTask ever stalls > WDT timeout
   emit("{\"t\":\"hello\",\"fw\":%d,\"ble\":\"%s\"}", FW_VERSION, ble::name);
 }
 
 void loop() {
+  esp_task_wdt_reset();
   static uint32_t lastUsbCheck = 0;
   if (millis() - lastUsbCheck > 100) {
     lastUsbCheck = millis();
@@ -1328,13 +1460,18 @@ void loop() {
 
   static uint32_t lastFrame = 0;
   static bool animating = false;
-  if (millis() - lastFrame >= 25) {  // ~40 fps cap
+  bool globeNow = !screenOff && !ota.active && !ble::passkey && xmas::showingGlobe(hostOnline(), showQrPage());
+  bool snowOn = !screenOff && !ota.active && !ble::passkey && xmas::snowActive(hostOnline(), showQrPage());
+  uint32_t frameInterval = animating ? 40 : snowOn ? 55 : 40;
+  if (millis() - lastFrame >= frameInterval) {  // ~18-25 fps: never outruns ~45ms QSPI flush
     uint32_t dt = millis() - lastFrame;
     lastFrame = millis();
     bool was = animating;
     animating = animStep(min<uint32_t>(dt, 100));
     animating = animPopup(dt) || animating;
-    if (animating || was) dirty = true;
+    animating = coins::step(min<uint32_t>(dt, 100)) || animating;
+    xmas::step(min<uint32_t>(dt, 100), snowOn, globeNow);
+    if (animating || was || snowOn) dirty = true;
   }
 
   updateBrightness();
@@ -1342,5 +1479,5 @@ void loop() {
     dirty = false;
     render();
   }
-  if (!animating) delay(5);
+  delay(animating ? 2 : 5);
 }
